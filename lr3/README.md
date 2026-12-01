@@ -1,6 +1,6 @@
 # ЛР 3. PostgreSQL в Kubernetes
 
-Шаги 1–3. [Методичка](https://github.com/Tasenko03/Containers-Orch/blob/d1512dd/lab3/docs/lab3.pdf)
+Шаги 1–3.
 
 ## Создание ресурсов
 
@@ -63,3 +63,145 @@ Endpoints:                10.244.0.5:5432
 **Важен ли порядок создания ресурсов?** Service и Deployment можно создать в любом порядке. Контейнер запустится после появления ConfigMap и Secret, на которые ссылается Deployment.
 
 **Что будет при масштабировании PostgreSQL до 0 и обратно до 1?** При нуле реплик Pod удалится. Постоянного тома нет, поэтому новый Pod создаст пустую БД, а Nextcloud потеряет доступ к прежним таблицам.
+
+![Проверка PostgreSQL](postgres-verification.png)
+
+---
+
+# Продолжение: Nextcloud (шаги 4–5, часть 3)
+
+Стенд для этой части поднят заново в kind с Kubernetes `v1.37.0`. PostgreSQL создаётся командами из раздела выше.
+
+## Nextcloud
+
+Все объекты Nextcloud лежат в одном файле [nextcloud.yml](nextcloud.yml) через разделитель `---`. Отличия от примера из методички:
+
+- Переменные `NEXTCLOUD_UPDATE`, `ALLOW_EMPTY_PASSWORD`, `POSTGRES_HOST`, `NEXTCLOUD_TRUSTED_DOMAINS` и `NEXTCLOUD_ADMIN_USER` перенесены из Deployment в `nextcloud-configmap` и подключаются через `envFrom`.
+- `POSTGRES_USER` и `POSTGRES_PASSWORD` берутся из `postgres-secret` через `secretKeyRef`, потому что в `postgres-configmap` их больше нет. `POSTGRES_DB` по-прежнему читается из `postgres-configmap`.
+- Добавлены пробы на `/status.php`. `startupProbe` даёт до 10 минут на первую установку, пока liveness и readiness не начали проверки. Readiness убирает Pod из Service, пока Nextcloud не отвечает. Liveness перезапускает зависший контейнер.
+- Пробы передают заголовок `Host: localhost`. Без него kubelet обращается по IP пода, которого нет в доверенных доменах, и установленный Nextcloud отвечает на `/status.php` кодом 400. `localhost` Nextcloud считает доверенным всегда.
+- Лимит памяти поднят с 256Mi до 1Gi, а `/var/www/html` вынесен в том `emptyDir`. Почему - в разделе «Что пошло не так».
+
+Пароль администратора генерируется при создании Secret, как и пароль PostgreSQL. ConfigMap и Secret PostgreSQL должны уже существовать.
+
+```bash
+(
+  set -eo pipefail
+  nc_password=$(openssl rand -hex 16)
+  sed "s/NEXTCLOUD_ADMIN_PASSWORD: \"\"/NEXTCLOUD_ADMIN_PASSWORD: \"$nc_password\"/" lr3/nextcloud.yml \
+    | kubectl create -f -
+)
+```
+
+### Проверка
+
+```bash
+kubectl rollout status deployment/nextcloud --timeout=600s
+kubectl get configmap/nextcloud-configmap secret/nextcloud-secret deployment/nextcloud
+kubectl get pods -l app=nextcloud
+kubectl describe configmap/nextcloud-configmap
+kubectl describe secret/nextcloud-secret     # значения скрыты, видны только размеры в байтах
+kubectl describe deployment/nextcloud        # пробы и источники переменных окружения
+kubectl logs deployment/nextcloud            # ход самоустановки Nextcloud
+
+kubectl exec deployment/nextcloud -- curl -fsS -H 'Host: localhost' http://localhost/status.php
+```
+
+После установки `status.php` возвращает JSON с `"installed":true`.
+
+- [x] Живой прогон в kind с Kubernetes `v1.37.0`.
+
+```text
+configmap/nextcloud-configmap created
+secret/nextcloud-secret created
+deployment.apps/nextcloud created
+deployment "nextcloud" successfully rolled out
+
+NAME                         READY   STATUS    RESTARTS   AGE
+nextcloud-547b554bd7-zjg9s   1/1     Running   0          21s
+postgres-b8bdcc774-nsrv9     1/1     Running   0          24s
+
+{"installed":true,"maintenance":false,"needsDbUpgrade":false,"version":"34.0.6.2",...}
+
+$ kubectl logs deployment/nextcloud
+Initializing nextcloud 34.0.6.2 ...
+New nextcloud instance
+Installing with PostgreSQL database
+Starting nextcloud installation
+Nextcloud was successfully installed
+Setting trusted domains…
+System config value trusted_domains => 1 set to string 127.0.0.1
+System config value trusted_domains => 2 set to string localhost
+Initializing finished
+... AH00163: Apache/2.4.71 (Debian) PHP/8.5.13 configured -- resuming normal operations
+... "GET /status.php HTTP/1.1" 200 1053 "-" "kube-probe/1.37"
+```
+
+### Что пошло не так
+
+Первый запуск шел с лимитами из методички: 256Mi памяти и без тома. Nextcloud установился, но при первом входе в веб-интерфейс начал строить превью файлов, и контейнер завершился с `OOMKilled`.
+
+Kubernetes перезапустил контейнер, а вместе с контейнером пропала его файловая система, включая `config.php`. Nextcloud решил, что установлен впервые, и начал установку заново в базу, где уже были его таблицы. Таблицы принадлежали пользователю БД, созданному первой установкой, поэтому установка падала с ошибкой:
+
+```text
+SQLSTATE[42501]: Insufficient privilege: 7 ERROR:  permission denied for table oc_migrations
+```
+
+Исправления:
+
+- лимит памяти поднят до 1Gi;
+- `/var/www/html` смонтирован в `emptyDir`. Такой том живёт, пока жив Pod, поэтому перезапуск контейнера (из-за OOM или liveness-пробы) больше не стирает `config.php`.
+
+Чтобы начать с чистой базы, Nextcloud удалён, PostgreSQL отмасштабирован до 0 и обратно до 1, и всё создано заново командами выше.
+
+## Подключение извне
+
+```bash
+kubectl expose deployment nextcloud --type=NodePort --port=80
+kubectl port-forward service/nextcloud 8080:80
+```
+
+В kind порт NodePort не проброшен на хост, поэтому вместо `minikube service nextcloud` используется `kubectl port-forward`. Nextcloud открывается на http://localhost:8080. Логин - `lab3_admin`, пароль выводит команда:
+
+```bash
+kubectl get secret nextcloud-secret -o jsonpath='{.data.NEXTCLOUD_ADMIN_PASSWORD}' | base64 -d; echo
+```
+
+![Nextcloud после входа](nextcloud-dashboard.png)
+
+## Дашборд (шаг 3*)
+
+Команда `minikube dashboard` есть только в minikube. В kind Kubernetes Dashboard ставится официальным манифестом, а для входа создаётся ServiceAccount из [dashboard-admin.yml](dashboard-admin.yml). Роль `cluster-admin` даёт полный доступ к кластеру, поэтому так можно делать только на локальном стенде.
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/dashboard/v2.7.0/aio/deploy/recommended.yaml
+kubectl create -f lr3/dashboard-admin.yml
+kubectl -n kubernetes-dashboard rollout status deployment/kubernetes-dashboard --timeout=300s
+kubectl -n kubernetes-dashboard create token admin-user
+kubectl -n kubernetes-dashboard port-forward service/kubernetes-dashboard 8443:443
+```
+
+Дашборд открывается на https://localhost:8443. Сертификат самоподписанный, браузер предупредит о нём. Для входа выбирается вариант Token и вставляется вывод `create token`. В пространстве имён `default` видны все созданные ранее объекты: Deployment, Pod, Service, ConfigMap и Secret для PostgreSQL и Nextcloud.
+
+![Kubernetes Dashboard](k8s-dashboard.png)
+
+## Дополнительные вопросы: проверка на стенде
+
+**Порядок создания ресурсов.** Deployment Nextcloud ссылается на ConfigMap и Secret обоих приложений, поэтому его создают последним.
+
+**Масштабирование PostgreSQL до 0 и обратно до 1.**
+
+```bash
+kubectl scale deployment/postgres --replicas=0
+kubectl scale deployment/postgres --replicas=1
+```
+
+- До масштабирования в базе была 131 таблица Nextcloud, после — 0.
+- Вместе с базой пропала роль `oc_admin`. Её Nextcloud создал при установке и записал в `config.php`. В логе PostgreSQL каждое подключение заканчивается ошибкой `FATAL:  password authentication failed for user "oc_admin"`.
+- Nextcloud отвечает `Internal Server Error` и на страницы, и на `/status.php`.
+- Readiness-проба получает 500 и выводит Pod из Service (`0/1`, endpoint `ready=false`). Liveness-проба перезапускает контейнер.
+- Перезапуск не помогает. `config.php` лежит в `emptyDir` и переживает перезапуск контейнера, поэтому Nextcloud по-прежнему считает себя установленным и ходит в базу под несуществующей ролью.
+
+Сам Nextcloud не восстановится. Его можно только переустановить с нуля, пересоздав Pod: `kubectl rollout restart deployment/nextcloud`. Вместе с Pod удаляется `emptyDir`, и установка начинается заново в пустую базу. Пользователи и файлы при этом теряются. Чтобы данные переживали перезапуск, PostgreSQL нужен PersistentVolumeClaim.
+
+![Nextcloud после масштабирования PostgreSQL](nextcloud-after-scale.png)

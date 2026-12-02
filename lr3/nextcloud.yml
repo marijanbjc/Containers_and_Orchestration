@@ -42,6 +42,23 @@ spec:
       volumes:
         - name: nextcloud-html
           emptyDir: {}
+      # Ждем, пока PostgreSQL ответит на SQL-запрос: если автоустановка исчерпает попытки, version.php останется в томе, и после перезапуска entrypoint пропустит установку
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:14
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - >-
+              until PGPASSWORD="$POSTGRES_PASSWORD" psql -w -h postgres-service
+              -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'SELECT 1' >/dev/null 2>&1;
+              do echo 'waiting for postgres'; sleep 2; done
+          envFrom:
+            - configMapRef:
+                name: postgres-configmap
+            - secretRef:
+                name: postgres-secret
       containers:
         - name: nextcloud
           image: docker.io/nextcloud:stable-apache
@@ -88,31 +105,25 @@ spec:
                   key: NEXTCLOUD_ADMIN_PASSWORD
           # Первая установка идет до старта Apache, поэтому даём до 10 минут
           startupProbe:
-            httpGet:
-              path: /status.php
+            tcpSocket:
               port: http
-              httpHeaders:
-                - name: Host
-                  value: localhost
             periodSeconds: 10
             failureThreshold: 60
+          # status.php отвечает 200 и у неустановленного Nextcloud, поэтому проверяем "installed":true.
+          # Запрос на localhost, а не на IP пода: IP нет в доверенных доменах, Nextcloud ответил бы 400
           readinessProbe:
-            httpGet:
-              path: /status.php
-              port: http
-              httpHeaders:
-                - name: Host
-                  value: localhost
+            exec:
+              command:
+                - sh
+                - -c
+                - curl -fsS -m 4 http://localhost/status.php | grep -q '"installed":true'
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 3
+          # Только жив ли Apache: при сбое базы перезапуск контейнера не помогает
           livenessProbe:
-            httpGet:
-              path: /status.php
+            tcpSocket:
               port: http
-              httpHeaders:
-                - name: Host
-                  value: localhost
             periodSeconds: 20
             timeoutSeconds: 5
             failureThreshold: 3

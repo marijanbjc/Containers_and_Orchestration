@@ -78,8 +78,11 @@ Endpoints:                10.244.0.5:5432
 
 - Переменные `NEXTCLOUD_UPDATE`, `ALLOW_EMPTY_PASSWORD`, `POSTGRES_HOST`, `NEXTCLOUD_TRUSTED_DOMAINS` и `NEXTCLOUD_ADMIN_USER` перенесены из Deployment в `nextcloud-configmap` и подключаются через `envFrom`.
 - `POSTGRES_USER` и `POSTGRES_PASSWORD` берутся из `postgres-secret` через `secretKeyRef`, потому что в `postgres-configmap` их больше нет. `POSTGRES_DB` по-прежнему читается из `postgres-configmap`.
-- Добавлены пробы на `/status.php`. `startupProbe` даёт до 10 минут на первую установку, пока liveness и readiness не начали проверки. Readiness убирает Pod из Service, пока Nextcloud не отвечает. Liveness перезапускает зависший контейнер.
-- Пробы передают заголовок `Host: localhost`. Без него kubelet обращается по IP пода, которого нет в доверенных доменах, и установленный Nextcloud отвечает на `/status.php` кодом 400. `localhost` Nextcloud считает доверенным всегда.
+- Добавлены пробы, у каждой своя задача:
+  - `startupProbe` и `livenessProbe` проверяют только, что Apache принимает соединения на порту `http`. Startup даёт до 10 минут на первую установку, которая идёт до старта Apache. Liveness перезапускает контейнер, если Apache перестал отвечать. От базы она не зависит: при сбое PostgreSQL перезапуск контейнера ничего не исправит.
+  - `readinessProbe` запрашивает `/status.php` и требует в ответе `"installed":true`. Пока Nextcloud не установлен или не может работать с базой, Pod не получает трафик из Service. Одного кода ответа мало: неустановленный Nextcloud тоже отвечает 200, только с `"installed":false`.
+  - Readiness обращается к `http://localhost` изнутри контейнера. HTTP-проба kubelet пошла бы по IP пода, которого нет в доверенных доменах, и установленный Nextcloud ответил бы на `/status.php` кодом 400. `localhost` Nextcloud считает доверенным всегда.
+- Init-контейнер `wait-for-postgres` ждёт, пока PostgreSQL ответит на `SELECT 1`. Автоустановка Nextcloud делает 11 попыток с паузой 10 секунд. Если база за это время не поднялась, контейнер падает, а `version.php` уже лежит в `emptyDir`. После перезапуска entrypoint образа видит этот файл, пропускает установку и запускает неустановленный Nextcloud.
 - Лимит памяти поднят с 256Mi до 1Gi, а `/var/www/html` вынесен в том `emptyDir`. Почему - в разделе «Что пошло не так».
 
 Пароль администратора генерируется при создании Secret, как и пароль PostgreSQL. ConfigMap и Secret PostgreSQL должны уже существовать.
@@ -199,9 +202,11 @@ kubectl scale deployment/postgres --replicas=1
 - До масштабирования в базе была 131 таблица Nextcloud, после — 0.
 - Вместе с базой пропала роль `oc_admin`. Её Nextcloud создал при установке и записал в `config.php`. В логе PostgreSQL каждое подключение заканчивается ошибкой `FATAL:  password authentication failed for user "oc_admin"`.
 - Nextcloud отвечает `Internal Server Error` и на страницы, и на `/status.php`.
-- Readiness-проба получает 500 и выводит Pod из Service (`0/1`, endpoint `ready=false`). Liveness-проба перезапускает контейнер.
-- Перезапуск не помогает. `config.php` лежит в `emptyDir` и переживает перезапуск контейнера, поэтому Nextcloud по-прежнему считает себя установленным и ходит в базу под несуществующей ролью.
+- Readiness-проба получает 500 и выводит Pod из Service (`0/1`, endpoint `ready=false`).
+- В этом прогоне liveness тоже проверяла `/status.php` и перезапускала контейнер. Перезапуск не помогал: `config.php` лежит в `emptyDir` и переживает перезапуск контейнера, поэтому Nextcloud по-прежнему считал себя установленным и ходил в базу под несуществующей ролью. После этого liveness переведена на проверку порта Apache, чтобы сбой базы не вызывал бесполезных перезапусков.
 
-Сам Nextcloud не восстановится. Его можно только переустановить с нуля, пересоздав Pod: `kubectl rollout restart deployment/nextcloud`. Вместе с Pod удаляется `emptyDir`, и установка начинается заново в пустую базу. Пользователи и файлы при этом теряются. Чтобы данные переживали перезапуск, PostgreSQL нужен PersistentVolumeClaim.
+Сам Nextcloud не восстановится. Его можно только переустановить с нуля, пересоздав Pod: `kubectl rollout restart deployment/nextcloud`. Вместе с Pod удаляется `emptyDir`, и установка начинается заново в пустую базу. Пользователи и файлы при этом теряются.
+
+Чтобы данные переживали замену подов, постоянный том нужен обоим приложениям. PersistentVolumeClaim для PostgreSQL сохранит базу. Но `emptyDir` Nextcloud удаляется вместе с Pod, а с ним `config.php` и загруженные файлы. Новый Pod начнёт установку заново в базу, где уже есть таблицы Nextcloud, как в разделе «Что пошло не так». Поэтому для `/var/www/html` нужен свой PersistentVolumeClaim.
 
 ![Nextcloud после масштабирования PostgreSQL](nextcloud-after-scale.png)

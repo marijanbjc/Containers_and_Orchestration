@@ -76,8 +76,8 @@ Endpoints:                10.244.0.5:5432
 
 Все объекты Nextcloud лежат в одном файле [nextcloud.yml](nextcloud.yml) через разделитель `---`. Отличия от примера из методички:
 
-- Переменные `NEXTCLOUD_UPDATE`, `ALLOW_EMPTY_PASSWORD`, `POSTGRES_HOST`, `NEXTCLOUD_TRUSTED_DOMAINS` и `NEXTCLOUD_ADMIN_USER` перенесены из Deployment в `nextcloud-configmap` и подключаются через `envFrom`.
-- `POSTGRES_USER` и `POSTGRES_PASSWORD` берутся из `postgres-secret` через `secretKeyRef`, потому что в `postgres-configmap` их больше нет. `POSTGRES_DB` по-прежнему читается из `postgres-configmap`.
+- Переменные `NEXTCLOUD_UPDATE`, `ALLOW_EMPTY_PASSWORD`, `POSTGRES_HOST`, `NEXTCLOUD_TRUSTED_DOMAINS` и `NEXTCLOUD_ADMIN_USER` перенесены из Deployment в `nextcloud-configmap`. Туда же добавлена `POSTGRES_DB`.
+- Логин и пароль базы (`POSTGRES_USER`, `POSTGRES_PASSWORD`) лежат в `nextcloud-secret` рядом с паролем администратора. Deployment подключает `nextcloud-configmap` и `nextcloud-secret` целиком через `envFrom` и не ссылается на ConfigMap и Secret PostgreSQL. Минус такой схемы: пароль базы хранится в двух Secret, и при его смене нужно обновить оба.
 - Добавлены пробы, у каждой своя задача:
   - `startupProbe` и `livenessProbe` проверяют только, что Apache принимает соединения на порту `http`. Startup даёт до 10 минут на первую установку, которая идёт до старта Apache. Liveness перезапускает контейнер, если Apache перестал отвечать. От базы она не зависит: при сбое PostgreSQL перезапуск контейнера ничего не исправит.
   - `readinessProbe` запрашивает `/status.php` и требует в ответе `"installed":true`. Пока Nextcloud не установлен или не может работать с базой, Pod не получает трафик из Service. Одного кода ответа мало: неустановленный Nextcloud тоже отвечает 200, только с `"installed":false`.
@@ -85,13 +85,16 @@ Endpoints:                10.244.0.5:5432
 - Init-контейнер `wait-for-postgres` ждёт, пока PostgreSQL ответит на `SELECT 1`. Автоустановка Nextcloud делает 11 попыток с паузой 10 секунд. Если база за это время не поднялась, контейнер падает, а `version.php` уже лежит в `emptyDir`. После перезапуска entrypoint образа видит этот файл, пропускает установку и запускает неустановленный Nextcloud.
 - Лимит памяти поднят с 256Mi до 1Gi, а `/var/www/html` вынесен в том `emptyDir`. Почему - в разделе «Что пошло не так».
 
-Пароль администратора генерируется при создании Secret, как и пароль PostgreSQL. ConfigMap и Secret PostgreSQL должны уже существовать.
+Пароль администратора генерируется при создании Secret, как и пароль PostgreSQL. Пароль базы копируется в `nextcloud-secret` из `postgres-secret`, поэтому `postgres-secret` должен уже существовать.
 
 ```bash
 (
   set -eo pipefail
   nc_password=$(openssl rand -hex 16)
-  sed "s/NEXTCLOUD_ADMIN_PASSWORD: \"\"/NEXTCLOUD_ADMIN_PASSWORD: \"$nc_password\"/" lr3/nextcloud.yml \
+  pg_password=$(kubectl get secret postgres-secret -o jsonpath='{.data.POSTGRES_PASSWORD}' | base64 -d)
+  test -n "$pg_password"
+  sed -e "s/NEXTCLOUD_ADMIN_PASSWORD: \"\"/NEXTCLOUD_ADMIN_PASSWORD: \"$nc_password\"/" \
+      -e "s/POSTGRES_PASSWORD: \"\"/POSTGRES_PASSWORD: \"$pg_password\"/" lr3/nextcloud.yml \
     | kubectl create -f -
 )
 ```
@@ -190,7 +193,7 @@ kubectl -n kubernetes-dashboard port-forward service/kubernetes-dashboard 8443:4
 
 ## Дополнительные вопросы: проверка на стенде
 
-**Порядок создания ресурсов.** Deployment Nextcloud ссылается на ConfigMap и Secret обоих приложений, поэтому его создают последним.
+**Порядок создания ресурсов.** Deployment Nextcloud ссылается только на свои ConfigMap и Secret, но PostgreSQL всё равно создают первым: при создании `nextcloud-secret` в него копируется пароль из `postgres-secret`. Если база ещё не готова, init-контейнер Nextcloud её подождёт.
 
 **Масштабирование PostgreSQL до 0 и обратно до 1.**
 

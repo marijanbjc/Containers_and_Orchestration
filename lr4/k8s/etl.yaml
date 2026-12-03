@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: etl
+  labels:
+    app.kubernetes.io/part-of: orders
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: etl
+  template:
+    metadata:
+      labels:
+        app: etl
+        app.kubernetes.io/part-of: orders
+    spec:
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: init-db
+          image: lr4-init:1
+          imagePullPolicy: Never
+          envFrom:
+            - configMapRef:
+                name: orders-config
+            - secretRef:
+                name: orders-password
+      containers:
+        - name: etl
+          image: lr4-etl:1
+          imagePullPolicy: Never
+          command:
+            - sh
+            - -ec
+            - |
+              while true
+              do
+                python -u main.py ./data
+                touch /tmp/etl-ready
+                sleep "$ETL_INTERVAL"
+              done
+          envFrom:
+            - configMapRef:
+                name: orders-config
+          env:
+            - name: PGUSER
+              value: $(POSTGRES_USER)
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: orders-password
+                  key: POSTGRES_PASSWORD
+            - name: SOURCE_DB_URL
+              value: postgresql+psycopg://$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
+            - name: TARGET_DB_URL
+              value: postgresql+psycopg://$(POSTGRES_HOST):$(POSTGRES_PORT)/$(TARGET_DB)
+          readinessProbe:
+            exec:
+              command:
+                - test
+                - -f
+                - /tmp/etl-ready
+            periodSeconds: 3
+          volumeMounts:
+            - name: snapshots
+              mountPath: /home/appuser/src/data
+      volumes:
+        - name: snapshots
+          emptyDir: {}

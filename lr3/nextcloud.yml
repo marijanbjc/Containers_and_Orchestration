@@ -8,6 +8,7 @@ data:
   NEXTCLOUD_UPDATE: "1"
   ALLOW_EMPTY_PASSWORD: "yes"
   POSTGRES_HOST: "postgres-service"
+  POSTGRES_DB: "postgres"
   NEXTCLOUD_TRUSTED_DOMAINS: "127.0.0.1 localhost"
   NEXTCLOUD_ADMIN_USER: "lab3_admin"
 ---
@@ -20,6 +21,9 @@ metadata:
 type: Opaque
 stringData:
   NEXTCLOUD_ADMIN_PASSWORD: ""
+  # Логин и пароль базы для Nextcloud. Пароль при создании копируется из postgres-secret, см. README
+  POSTGRES_USER: "lab3_user"
+  POSTGRES_PASSWORD: ""
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -51,14 +55,14 @@ spec:
             - sh
             - -c
             - >-
-              until PGPASSWORD="$POSTGRES_PASSWORD" psql -w -h postgres-service
+              until PGPASSWORD="$POSTGRES_PASSWORD" psql -w -h "$POSTGRES_HOST"
               -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'SELECT 1' >/dev/null 2>&1;
               do echo 'waiting for postgres'; sleep 2; done
           envFrom:
             - configMapRef:
-                name: postgres-configmap
+                name: nextcloud-configmap
             - secretRef:
-                name: postgres-secret
+                name: nextcloud-secret
       containers:
         - name: nextcloud
           image: docker.io/nextcloud:stable-apache
@@ -82,27 +86,8 @@ spec:
           envFrom:
             - configMapRef:
                 name: nextcloud-configmap
-          env:
-            - name: POSTGRES_DB
-              valueFrom:
-                configMapKeyRef:
-                  name: postgres-configmap
-                  key: POSTGRES_DB
-            - name: POSTGRES_USER
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_USER
-            - name: POSTGRES_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: postgres-secret
-                  key: POSTGRES_PASSWORD
-            - name: NEXTCLOUD_ADMIN_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: nextcloud-secret
-                  key: NEXTCLOUD_ADMIN_PASSWORD
+            - secretRef:
+                name: nextcloud-secret
           # Первая установка идет до старта Apache, поэтому даём до 10 минут
           startupProbe:
             tcpSocket:

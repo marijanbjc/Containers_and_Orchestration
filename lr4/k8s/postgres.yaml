@@ -48,9 +48,9 @@ spec:
               containerPort: 5432
           envFrom:
             - configMapRef:
-                name: orders-config
+                name: postgres-config
             - secretRef:
-                name: orders-password
+                name: postgres-secret
           env:
             - name: PGDATA
               value: /var/lib/postgresql/data/pgdata

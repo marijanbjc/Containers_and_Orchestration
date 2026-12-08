@@ -25,9 +25,9 @@ spec:
           imagePullPolicy: Never
           envFrom:
             - configMapRef:
-                name: orders-config
+                name: etl-config
             - secretRef:
-                name: orders-password
+                name: etl-secret
       containers:
         - name: etl
           image: lr4-etl:1
@@ -44,14 +44,14 @@ spec:
               done
           envFrom:
             - configMapRef:
-                name: orders-config
+                name: etl-config
           env:
             - name: PGUSER
               value: $(POSTGRES_USER)
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
-                  name: orders-password
+                  name: etl-secret
                   key: POSTGRES_PASSWORD
             - name: SOURCE_DB_URL
               value: postgresql+psycopg://$(POSTGRES_HOST):$(POSTGRES_PORT)/$(POSTGRES_DB)
